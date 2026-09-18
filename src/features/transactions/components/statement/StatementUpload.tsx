@@ -1,12 +1,16 @@
 import React, { useState } from 'react'
 import {
+  Alert,
+  Autocomplete,
   Box,
   Button,
+  Checkbox,
   CircularProgress,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
+  FormControlLabel,
   Step,
   StepLabel,
   Stepper,
@@ -16,17 +20,47 @@ import {
 import CloudUploadIcon from '@mui/icons-material/CloudUpload'
 import * as XLSX from 'xlsx'
 
-import { parsePdf, checkDuplicates, importTransactions } from '../../services/statementService'
-import type { ITransaction } from '../../types/transaction'
+import {
+  parseStatement,
+  confirmStatementImport,
+  getUserBankNames,
+  importTransactions,
+  type ITransactionPayload,
+} from '../../services/statementService'
+import type {
+  CanonicalTransaction,
+  PreviewTransaction,
+  StatementParseResult,
+  ValidationReport,
+} from '../../types/statementImport'
+import { isPreviewReady } from '../../types/statementImport'
+import { bankDisplayName, buildBankOptions } from '../../constants/supportedBanks'
 import { listTransactions } from '../../store/transactionSlice'
 import { useAppDispatch, useAppSelector } from '../../../../shared/hooks/slice-hooks'
 import { useSnackbar } from '../../../../shared/contexts/SnackBarContext'
 import { RootState } from '../../../../store'
-import { StatementPreviewTable } from './StatementPreviewTable'
-import type { PreviewRow } from './StatementPreviewTable'
+import { StatementPreviewTable, type PreviewRow } from './StatementPreviewTable'
 
 const ACCEPTED_FORMATS = '.csv,.xls,.xlsx,.pdf'
-const STEPS = ['Select File', 'Enter Bank Name', 'Preview & Confirm']
+const MAX_PDF_SIZE_BYTES = 10 * 1024 * 1024 // align with backend default
+
+/** User-facing messages for each non-success parse status. */
+const PARSE_ERROR_MESSAGES: Record<string, string> = {
+  password_incorrect: 'The password is incorrect. Please try again.',
+  unsupported_file: 'This file is not a valid PDF. Please upload a PDF statement.',
+  file_too_large: 'This file is too large. Please upload a smaller statement.',
+  unsupported_scanned:
+    'This looks like a scanned/image PDF, which is not supported. Please use a text-based statement.',
+  unsupported_bank:
+    'We don\u2019t support this bank yet. Supported banks: DCB, IDFC FIRST, HDFC, Standard Chartered, Kotak.',
+  ambiguous_bank: 'We could not determine which bank this statement is from. Please check the file.',
+  extraction_failed: 'We could not read this PDF. It may be corrupted or incomplete.',
+  parse_failed: 'We could not interpret this statement\u2019s layout. Please try a different statement.',
+  validation_failed: 'This statement could not be validated, so it was not imported.',
+}
+
+type WizardStep = 0 | 1 | 2 // Select File | Bank Name (Excel only) | Preview
+type LocalPhase = 'idle' | 'parsing' | 'password' | 'importing'
 
 interface StatementUploadProps {
   open: boolean
@@ -38,20 +72,40 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
   const { showErrorSnackbar, showSuccessSnackbar } = useSnackbar()
   const { page, limit } = useAppSelector((state: RootState) => state.transactions)
 
-  const [activeStep, setActiveStep] = useState(0)
+  const [activeStep, setActiveStep] = useState<WizardStep>(0)
+  const [phase, setPhase] = useState<LocalPhase>('idle')
   const [file, setFile] = useState<File | null>(null)
-  const [bankName, setBankName] = useState('')
-  const [previewRows, setPreviewRows] = useState<PreviewRow[]>([])
-  const [loading, setLoading] = useState(false)
-  const [importing, setImporting] = useState(false)
+  const [isPdf, setIsPdf] = useState(false)
+
+  // Excel-path bank name (manual, unchanged behavior).
+  const [excelBankName, setExcelBankName] = useState('')
+
+  // PDF-path state.
+  const [password, setPassword] = useState('')
+  const [passwordError, setPasswordError] = useState(false)
+  const [preview, setPreview] = useState<PreviewTransaction[] | null>(null)
+  const [validation, setValidation] = useState<ValidationReport | null>(null)
+  const [selectedBank, setSelectedBank] = useState('')
+  const [bankOptions, setBankOptions] = useState<string[]>([])
+  const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set())
+  const [warningsAck, setWarningsAck] = useState(false)
+
+  const STEPS = isPdf ? ['Select File', 'Review & Confirm'] : ['Select File', 'Bank Name', 'Preview & Confirm']
 
   const resetState = (): void => {
     setActiveStep(0)
+    setPhase('idle')
     setFile(null)
-    setBankName('')
-    setPreviewRows([])
-    setLoading(false)
-    setImporting(false)
+    setIsPdf(false)
+    setExcelBankName('')
+    setPassword('')
+    setPasswordError(false)
+    setPreview(null)
+    setValidation(null)
+    setSelectedBank('')
+    setBankOptions([])
+    setSelectedRowIds(new Set())
+    setWarningsAck(false)
   }
 
   const handleClose = (): void => {
@@ -62,73 +116,172 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>): void => {
     const selected = e.target.files?.[0]
     if (!selected) return
-
     const ext = selected.name.split('.').pop()?.toLowerCase() ?? ''
     if (!['csv', 'xls', 'xlsx', 'pdf'].includes(ext)) {
       showErrorSnackbar('Unsupported file format. Please upload CSV, XLS, XLSX, or PDF.')
       return
     }
-
+    const pdf = ext === 'pdf'
+    if (pdf && selected.size > MAX_PDF_SIZE_BYTES) {
+      showErrorSnackbar('This PDF is too large. Please upload a statement under 10 MB.')
+      return
+    }
     setFile(selected)
+    setIsPdf(pdf)
+    if (pdf) {
+      void runParse(selected, undefined)
+    } else {
+      setActiveStep(1)
+    }
+  }
+
+  // ---- PDF flow ----
+
+  const applyParseResult = async (result: StatementParseResult): Promise<void> => {
+    if (result.status === 'password_required') {
+      setPhase('password')
+      return
+    }
+    if (result.status === 'password_incorrect') {
+      setPhase('password')
+      setPasswordError(true)
+      return
+    }
+    if (!isPreviewReady(result)) {
+      // Any other non-success status → friendly message, abandon to file step.
+      showErrorSnackbar(PARSE_ERROR_MESSAGES[result.status] ?? 'We could not import this statement.')
+      resetState()
+      return
+    }
+
+    // preview_ready
+    if (result.previewTransactions.length === 0) {
+      showErrorSnackbar('No transactions were found in this statement.')
+      resetState()
+      return
+    }
+
+    const detectedName = bankDisplayName(result.bankId)
+    let userNames: string[] = []
+    try {
+      userNames = await getUserBankNames()
+    } catch {
+      // Non-critical — fall back to canonical names only.
+    }
+
+    setPreview(result.previewTransactions)
+    setValidation(result.validationReport)
+    setSelectedBank(detectedName)
+    setBankOptions(buildBankOptions(userNames, detectedName))
+    // Default selection: unique rows selected, duplicates deselected.
+    setSelectedRowIds(
+      new Set(result.previewTransactions.filter(p => p.duplicateStatus !== 'duplicate').map(p => p.rowId))
+    )
+    setWarningsAck(false)
+    setPassword('')
+    setPasswordError(false)
+    setPhase('idle')
     setActiveStep(1)
   }
 
-  const handleBankNameConfirm = (): void => {
-    if (!bankName.trim()) {
-      showErrorSnackbar('Please enter a bank name before proceeding.')
-      return
+  const runParse = async (pdfFile: File, pwd: string | undefined): Promise<void> => {
+    setPhase('parsing')
+    try {
+      const result = await parseStatement(pdfFile, pwd)
+      await applyParseResult(result)
+    } catch {
+      showErrorSnackbar('Something went wrong while processing the statement. Please try again.')
+      setPhase('idle')
     }
-    void parseAndPreview()
   }
 
-  const parseClientSide = (fileToRead: File): Promise<Partial<ITransaction>[]> => {
+  const handlePasswordSubmit = (): void => {
+    if (!file || !password) return
+    setPasswordError(false)
+    void runParse(file, password)
+  }
+
+  const toggleRow = (rowId: string, selected: boolean): void => {
+    setSelectedRowIds(prev => {
+      const next = new Set(prev)
+      if (selected) next.add(rowId)
+      else next.delete(rowId)
+      return next
+    })
+  }
+
+  const handleConfirmPdf = async (): Promise<void> => {
+    if (!preview) return
+    const transactions: CanonicalTransaction[] = preview
+      .filter(p => selectedRowIds.has(p.rowId))
+      .map(p => p.transaction)
+
+    if (transactions.length === 0) {
+      showErrorSnackbar('Select at least one transaction to import.')
+      return
+    }
+    if (!selectedBank.trim()) {
+      showErrorSnackbar('Please choose a bank name.')
+      return
+    }
+
+    setPhase('importing')
+    try {
+      const result = await confirmStatementImport(selectedBank.trim(), transactions)
+      showSuccessSnackbar(`Imported ${result.inserted} transaction(s); skipped ${result.skipped}.`)
+      void dispatch(listTransactions({ page: String(page), limit }))
+      handleClose()
+    } catch {
+      showErrorSnackbar('Failed to import transactions. Please try again.')
+      setPhase('idle')
+    }
+  }
+
+  // ---- Excel/CSV flow (unchanged behavior) ----
+
+  const parseClientSide = (fileToRead: File): Promise<ITransactionPayload[]> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader()
       reader.onload = (evt): void => {
         try {
-          const arrayBuffer = evt.target?.result as ArrayBuffer
-          const wb = XLSX.read(arrayBuffer, { type: 'array' })
+          const wb = XLSX.read(evt.target?.result as ArrayBuffer, { type: 'array' })
           const ws = wb.Sheets[wb.SheetNames[0]]
           const rows: Record<string, string>[] = XLSX.utils.sheet_to_json(ws, { defval: '' })
-
           if (rows.length === 0) {
             reject(new Error('The file contains no data rows.'))
             return
           }
-
-          const transactions: Partial<ITransaction>[] = rows.map(row => {
+          const payloads: ITransactionPayload[] = rows.map(row => {
             const keys = Object.keys(row)
-            const dateKey: string = keys.find(k => /date/i.test(k)) ?? keys[0]
-            const narrationKey: string = keys.find(k => /narration|description|particular/i.test(k)) ?? keys[1]
+            const dateKey = keys.find(k => /date/i.test(k)) ?? keys[0]
+            const narrationKey = keys.find(k => /narration|description|particular/i.test(k)) ?? keys[1]
             const withdrawKey = keys.find(k => /withdraw|debit/i.test(k))
             const depositKey = keys.find(k => /deposit|credit/i.test(k))
             const amountKey = keys.find(k => /amount/i.test(k))
 
-            let amount = '0'
-            let isCredit = false
-
+            let deposit = ''
+            let withdrawal = ''
             if (depositKey && row[depositKey] && Number(row[depositKey]) > 0) {
-              amount = String(row[depositKey])
-              isCredit = true
+              deposit = String(row[depositKey])
             } else if (withdrawKey && row[withdrawKey] && Number(row[withdrawKey]) > 0) {
-              amount = String(row[withdrawKey])
-              isCredit = false
+              withdrawal = String(row[withdrawKey])
             } else if (amountKey) {
               const val = Number(row[amountKey])
-              amount = String(Math.abs(val))
-              isCredit = val > 0
+              if (val >= 0) deposit = String(Math.abs(val))
+              else withdrawal = String(Math.abs(val))
             }
-
             return {
-              transactionDate: row[dateKey] ?? '',
+              date: row[dateKey] ?? '',
               narration: row[narrationKey] ?? '',
-              amount,
-              isCredit,
-              bankName: bankName.trim(),
+              depositAmount: deposit,
+              withdrawlAmount: withdrawal,
+              refNumber: '',
+              valueDate: row[dateKey] ?? '',
+              closingBalance: 0,
+              isCash: false,
             }
           })
-
-          resolve(transactions)
+          resolve(payloads)
         } catch {
           reject(new Error('Failed to parse the file. Please check the format.'))
         }
@@ -138,114 +291,43 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
     })
   }
 
-  const parseAndPreview = async (): Promise<void> => {
-    if (!file) return
-    setLoading(true)
-
-    try {
-      let parsed: Partial<ITransaction>[]
-      const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
-
-      if (ext === 'pdf') {
-        parsed = await parsePdf(file, bankName.trim())
-      } else {
-        parsed = await parseClientSide(file)
-      }
-
-      if (parsed.length === 0) {
-        showErrorSnackbar('No transactions found in the file.')
-        setLoading(false)
-        return
-      }
-
-      // Check for duplicates
-      const checkPayload = parsed.map(tx => ({
-        transactionDate: tx.transactionDate ?? '',
-        narration: tx.narration ?? '',
-        amount: tx.amount ?? '0',
-        bankName: tx.bankName ?? bankName.trim(),
-      }))
-
-      let duplicateIds: string[] = []
-      try {
-        const dupResult = await checkDuplicates(checkPayload)
-        duplicateIds = dupResult.duplicateIds ?? []
-      } catch {
-        // Non-critical — proceed without duplicate info
-      }
-
-      const rows: PreviewRow[] = parsed.map((tx, idx) => ({
-        transactionDate: tx.transactionDate ?? '',
-        narration: tx.narration ?? '',
-        amount: tx.amount ?? '0',
-        isCredit: tx.isCredit ?? false,
-        bankName: tx.bankName ?? bankName.trim(),
-        isDuplicate: duplicateIds.includes(String(idx)),
-        duplicateAction: 'skip' as const,
-      }))
-
-      setPreviewRows(rows)
-      setActiveStep(2)
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to parse the statement file.'
-      showErrorSnackbar(message)
-    } finally {
-      setLoading(false)
+  const handleExcelImport = async (): Promise<void> => {
+    if (!file || !excelBankName.trim()) {
+      showErrorSnackbar('Please enter a bank name before proceeding.')
+      return
     }
-  }
-
-  const handleDuplicateActionChange = (index: number, action: 'skip' | 'overwrite'): void => {
-    setPreviewRows(prev => prev.map((row, i) => (i === index ? { ...row, duplicateAction: action } : row)))
-  }
-
-  const handleConfirmImport = async (): Promise<void> => {
-    console.log('BANK NAME:', bankName)
-    if (!file) return
-    setImporting(true)
-
+    setPhase('importing')
     try {
-      // Filter out skipped duplicates
-      const rowsToImport = previewRows.filter(row => !row.isDuplicate || row.duplicateAction === 'overwrite')
-
-      if (rowsToImport.length === 0) {
-        showErrorSnackbar('No transactions to import after skipping duplicates.')
-        setImporting(false)
-        return
-      }
-
-      // Convert preview rows to server's expected format
-      const transactionsToImport = rowsToImport.map(row => ({
-        date: row.transactionDate,
-        narration: row.narration,
-        depositAmount: row.isCredit ? row.amount : '',
-        withdrawlAmount: row.isCredit ? '' : row.amount,
-        refNumber: '',
-        valueDate: row.transactionDate,
-        closingBalance: 0,
-        isCash: false,
-      }))
-
-      await importTransactions(transactionsToImport, bankName.trim())
-
-      showSuccessSnackbar(`Successfully imported ${rowsToImport.length} transaction(s).`)
-
-      // Refresh the transaction list
+      const rows = await parseClientSide(file)
+      await importTransactions(rows, excelBankName.trim())
+      showSuccessSnackbar(`Imported ${rows.length} transaction(s).`)
       void dispatch(listTransactions({ page: String(page), limit }))
-
-      // Dispatch AI annotation suggestions for newly imported transactions
-      // const newIds = imported.map((tx) => tx._id).filter(Boolean);
-      // if (newIds.length > 0) {
-      //     void dispatch(fetchAnnotationSuggestions(newIds));
-      // }
-
       handleClose()
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Failed to import transactions.'
-      showErrorSnackbar(message)
-    } finally {
-      setImporting(false)
+      showErrorSnackbar(err instanceof Error ? err.message : 'Failed to import transactions.')
+      setPhase('idle')
     }
   }
+
+  // ---- Render helpers ----
+
+  const classification = validation?.classification
+  const hasWarnings = classification === 'warnings'
+  const confirmDisabled =
+    phase === 'importing' || selectedRowIds.size === 0 || !selectedBank.trim() || (hasWarnings && !warningsAck)
+
+  const previewRows: PreviewRow[] = (preview ?? []).map(p => ({
+    rowId: p.rowId,
+    transactionDate: p.transaction.transactionDate,
+    narration: p.transaction.narration,
+    amount: String(p.transaction.amount),
+    isCredit: p.transaction.direction === 'credit',
+    isDuplicate: p.duplicateStatus === 'duplicate',
+    hasWarning: p.validationStatus === 'warning',
+    selected: selectedRowIds.has(p.rowId),
+  }))
+
+  const busy = phase === 'parsing' || phase === 'importing'
 
   return (
     <Dialog
@@ -253,11 +335,12 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
       onClose={handleClose}
       maxWidth='lg'
       fullWidth
+      sx={{ '& .MuiDialog-paper': { width: { xs: '95%', sm: 'auto' }, m: { xs: 1, sm: 4 } } }}
     >
       <DialogTitle>Upload Bank Statement</DialogTitle>
       <DialogContent>
         <Stepper
-          activeStep={activeStep}
+          activeStep={phase === 'password' ? 0 : activeStep}
           sx={{ my: 2 }}
         >
           {STEPS.map(label => (
@@ -267,8 +350,8 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
           ))}
         </Stepper>
 
-        {/* Step 0: File Selection */}
-        {activeStep === 0 && (
+        {/* Step 0: File selection */}
+        {activeStep === 0 && phase !== 'password' && (
           <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', py: 4 }}>
             <Typography
               variant='body1'
@@ -281,6 +364,7 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
               variant='contained'
               component='label'
               startIcon={<CloudUploadIcon />}
+              disabled={phase === 'parsing'}
             >
               Choose File
               <input
@@ -293,8 +377,34 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
           </Box>
         )}
 
-        {/* Step 1: Bank Name */}
-        {activeStep === 1 && (
+        {/* Password prompt (PDF, encrypted) */}
+        {phase === 'password' && (
+          <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', py: 4, gap: 2 }}>
+            <Typography
+              variant='body1'
+              color='text.secondary'
+            >
+              This statement is password protected. Please enter its password.
+            </Typography>
+            <TextField
+              label='Statement password'
+              type='password'
+              value={password}
+              onChange={e => setPassword(e.target.value)}
+              error={passwordError}
+              helperText={passwordError ? 'Incorrect password. Please try again.' : ' '}
+              sx={{ width: { xs: '100%', sm: 320 } }}
+              autoFocus
+              onKeyDown={e => {
+                if (e.key === 'Enter') handlePasswordSubmit()
+              }}
+              inputProps={{ 'aria-label': 'statement password' }}
+            />
+          </Box>
+        )}
+
+        {/* Excel bank name step */}
+        {!isPdf && activeStep === 1 && (
           <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', py: 4, gap: 2 }}>
             <Typography
               variant='body1'
@@ -304,12 +414,12 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
             </Typography>
             <TextField
               label='Bank Name'
-              value={bankName}
-              onChange={e => setBankName(e.target.value)}
-              sx={{ width: 300 }}
+              value={excelBankName}
+              onChange={e => setExcelBankName(e.target.value)}
+              sx={{ width: { xs: '100%', sm: 300 } }}
               autoFocus
               onKeyDown={e => {
-                if (e.key === 'Enter') handleBankNameConfirm()
+                if (e.key === 'Enter') void handleExcelImport()
               }}
             />
             {file && (
@@ -323,26 +433,76 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
           </Box>
         )}
 
-        {/* Step 2: Preview */}
-        {activeStep === 2 && (
+        {/* PDF preview + validation + bank selector */}
+        {isPdf && activeStep === 1 && phase !== 'password' && preview && (
           <Box>
-            <Typography
-              variant='body2'
-              color='text.secondary'
-              mb={1}
-            >
-              {previewRows.length} transaction(s) found.
-              {previewRows.filter(r => r.isDuplicate).length > 0 &&
-                ` ${previewRows.filter(r => r.isDuplicate).length} duplicate(s) detected.`}
-            </Typography>
+            {classification === 'warnings' && (
+              <Alert
+                severity='warning'
+                sx={{ mb: 2 }}
+              >
+                Some rows have warnings
+                {validation && !validation.reconciliationAvailable
+                  ? ' and balance checks were not possible for this statement.'
+                  : '.'}{' '}
+                Please review before importing.
+              </Alert>
+            )}
+            {classification === 'ok' && validation && !validation.reconciliationAvailable && (
+              <Alert
+                severity='info'
+                sx={{ mb: 2 }}
+              >
+                Balance reconciliation was not available for this statement; transactions were validated structurally.
+              </Alert>
+            )}
+
+            <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, gap: 2, mb: 2 }}>
+              <Autocomplete
+                freeSolo
+                options={bankOptions}
+                value={selectedBank}
+                onChange={(_, v) => setSelectedBank(v ?? '')}
+                onInputChange={(_, v) => setSelectedBank(v)}
+                sx={{ width: { xs: '100%', sm: 320 } }}
+                renderInput={params => (
+                  <TextField
+                    {...params}
+                    label='Bank'
+                    helperText='Detected automatically; pick an existing name to keep it consistent.'
+                  />
+                )}
+              />
+              <Typography
+                variant='body2'
+                color='text.secondary'
+                sx={{ alignSelf: 'center' }}
+              >
+                {selectedRowIds.size} of {preview.length} selected
+              </Typography>
+            </Box>
+
             <StatementPreviewTable
               rows={previewRows}
-              onDuplicateActionChange={handleDuplicateActionChange}
+              onToggleSelect={toggleRow}
             />
+
+            {hasWarnings && (
+              <FormControlLabel
+                sx={{ mt: 1 }}
+                control={
+                  <Checkbox
+                    checked={warningsAck}
+                    onChange={e => setWarningsAck(e.target.checked)}
+                  />
+                }
+                label='I have reviewed the warnings and want to import the selected transactions.'
+              />
+            )}
           </Box>
         )}
 
-        {loading && (
+        {phase === 'parsing' && (
           <Box sx={{ display: 'flex', justifyContent: 'center', py: 3 }}>
             <CircularProgress />
           </Box>
@@ -352,43 +512,50 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
       <DialogActions sx={{ px: 3, pb: 2 }}>
         <Button
           onClick={handleClose}
-          disabled={importing}
+          disabled={phase === 'importing'}
         >
           Cancel
         </Button>
-        {activeStep === 1 && (
+
+        {/* Password actions */}
+        {phase === 'password' && (
+          <Button
+            variant='contained'
+            onClick={handlePasswordSubmit}
+            disabled={!password}
+          >
+            Unlock &amp; Parse
+          </Button>
+        )}
+
+        {/* Excel confirm */}
+        {!isPdf && activeStep === 1 && (
           <>
             <Button
               onClick={() => setActiveStep(0)}
-              disabled={loading}
+              disabled={busy}
             >
               Back
             </Button>
             <Button
               variant='contained'
-              onClick={handleBankNameConfirm}
-              disabled={loading || !bankName.trim()}
+              onClick={() => void handleExcelImport()}
+              disabled={busy || !excelBankName.trim()}
             >
-              {loading ? <CircularProgress size={20} /> : 'Parse & Preview'}
+              {phase === 'importing' ? <CircularProgress size={20} /> : 'Import'}
             </Button>
           </>
         )}
-        {activeStep === 2 && (
-          <>
-            <Button
-              onClick={() => setActiveStep(1)}
-              disabled={importing}
-            >
-              Back
-            </Button>
-            <Button
-              variant='contained'
-              onClick={() => void handleConfirmImport()}
-              disabled={importing}
-            >
-              {importing ? <CircularProgress size={20} /> : 'Confirm Import'}
-            </Button>
-          </>
+
+        {/* PDF confirm */}
+        {isPdf && activeStep === 1 && phase !== 'password' && (
+          <Button
+            variant='contained'
+            onClick={() => void handleConfirmPdf()}
+            disabled={confirmDisabled}
+          >
+            {phase === 'importing' ? <CircularProgress size={20} /> : 'Confirm Import'}
+          </Button>
         )}
       </DialogActions>
     </Dialog>

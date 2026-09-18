@@ -11,8 +11,9 @@ export const API_ROUTES = {
     labels: '/transaction-logs/list-labels',
     addCashMemo: '/transaction-logs/add-cashmemo',
     uploadFile: '/transaction-logs/upload-data-from-file',
-    parsePdf: '/transaction-logs/parse-pdf',
-    checkDuplicates: '/transaction-logs/check-duplicates',
+    statementParse: '/transaction-logs/statement/parse',
+    statementConfirm: '/transaction-logs/statement/confirm',
+    bankNames: '/transaction-logs/bank-names',
   },
   transactionGroups: {
     list: '/transaction-groups',

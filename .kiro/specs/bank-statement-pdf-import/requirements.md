@@ -84,13 +84,27 @@ The existing Excel/CSV client-side parse-and-upload path MUST continue to work u
 6. THE preview SHALL make incorrect imports hard to trigger accidentally: the confirm action SHALL be distinct and warnings SHALL be visually prominent.
 7. THE frontend SHALL treat `rowId` as an opaque stable key used only for local selection state and SHALL NOT assume its format or send it to the backend.
 
+### Requirement 4A: Bank Selector (consistent bank names, no free-text duplication)
+
+**User Story:** As a user, I want to confirm the bank name from a controlled list rather than free-typing, so that my transactions are not fragmented across spelling variants ("IDFC" vs "Idfc First Bank").
+
+Bank identity is stored as a free-text `bankName` string (no `bankId` on transactions yet — that is a documented future migration). To keep names consistent without a migration, the PDF preview offers a controlled Bank_Selector.
+
+#### Acceptance Criteria
+
+1. WHEN Parse_Status is `preview_ready`, THE Statement_Upload_Wizard SHALL show a Bank_Selector whose options are the union of (a) the canonical supported-bank display names and (b) the user's existing bank names fetched from `GET /transaction-logs/bank-names` (Backend Requirement 14A).
+2. THE Bank_Selector SHALL be pre-selected to the detected bank's canonical display name (mapped from the parse response `bankId`), so the common case needs no user action.
+3. THE Bank_Selector SHALL prefer selection over free text to avoid duplicate spellings; WHERE a free-text/creatable option is offered for flexibility, the union list SHALL be surfaced first so the user reuses an existing name when one matches.
+4. THE chosen bank name SHALL be sent as `bankName` in the confirm request (Requirement 5).
+5. THE Excel/CSV path's existing manual bank-name entry SHALL remain unchanged (this selector applies to the PDF preview).
+
 ### Requirement 5: Confirmation and Import (stateless)
 
 **User Story:** As a user, I want to confirm the previewed transactions, so that they are saved to my account.
 
 #### Acceptance Criteria
 
-1. WHEN the user confirms, THE Statement_Upload_Wizard SHALL call the Backend_Contract confirm endpoint with a Confirm_Request `{ bankName, transactions }`, where `transactions` are the `transaction` objects of the rows the user selected (deselected rows are omitted), and `bankName` is the detected bank's display name from `statementMetadata`.
+1. WHEN the user confirms, THE Statement_Upload_Wizard SHALL call the Backend_Contract confirm endpoint with a Confirm_Request `{ bankName, transactions }`, where `transactions` are the `transaction` objects of the rows the user selected (deselected rows are omitted), and `bankName` is the bank name chosen in the Bank_Selector (Requirement 4A), pre-filled with the detected bank's canonical display name.
 2. WHEN the import succeeds, THE Statement_Upload_Wizard SHALL show a success Snackbar with the returned inserted/skipped counts and SHALL refresh the transaction list (dispatch the existing `listTransactions`).
 3. THE Statement_Upload_Wizard SHALL send the reviewed rows verbatim as received from the parse response (including the `transactionDate`, which travels as an ISO string over JSON and is revived server-side); it SHALL NOT re-upload or re-parse the PDF.
 4. WHEN the user cancels at the preview step, THE Statement_Upload_Wizard SHALL discard the preview without importing.

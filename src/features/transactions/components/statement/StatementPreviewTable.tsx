@@ -1,6 +1,7 @@
 import React, { useContext } from 'react'
 import {
   Box,
+  Checkbox,
   Chip,
   Table,
   TableBody,
@@ -8,8 +9,6 @@ import {
   TableContainer,
   TableHead,
   TableRow,
-  ToggleButton,
-  ToggleButtonGroup,
   Typography,
 } from '@mui/material'
 import WarningAmberIcon from '@mui/icons-material/WarningAmber'
@@ -17,25 +16,33 @@ import dayjs from 'dayjs'
 import { ColorModeContext } from '../../../../shared/contexts/ThemeContext'
 import { commonTableHeadingStyles } from '../../../../constants'
 
+/**
+ * A preview row for the statement upload table. Used by both the PDF flow
+ * (rows derived from backend Preview_Transaction) and any caller that supplies
+ * this shape. Selection is explicit: `selected` controls whether the row is
+ * imported. `isDuplicate`/`hasWarning` drive status chips.
+ */
 export interface PreviewRow {
+  /** Stable key for this row (the backend `rowId` for PDF rows). */
+  rowId: string
   transactionDate: string
   narration: string
   amount: string
   isCredit: boolean
-  bankName: string
   isDuplicate: boolean
-  /** "skip" or "overwrite" — only meaningful when isDuplicate is true */
-  duplicateAction: 'skip' | 'overwrite'
+  /** True when the backend flagged this row with a validation warning. */
+  hasWarning?: boolean
+  /** Whether this row is selected for import. */
+  selected: boolean
 }
 
 interface StatementPreviewTableProps {
   rows: PreviewRow[]
-  onDuplicateActionChange: (index: number, action: 'skip' | 'overwrite') => void
+  onToggleSelect: (rowId: string, selected: boolean) => void
 }
 
-const StatementPreviewTable: React.FC<StatementPreviewTableProps> = ({ rows, onDuplicateActionChange }) => {
+const StatementPreviewTable: React.FC<StatementPreviewTableProps> = ({ rows, onToggleSelect }) => {
   const { mode } = useContext(ColorModeContext)
-
   const headingStyle = commonTableHeadingStyles(mode)
 
   return (
@@ -47,19 +54,24 @@ const StatementPreviewTable: React.FC<StatementPreviewTableProps> = ({ rows, onD
       >
         <TableHead>
           <TableRow>
+            <TableCell
+              padding='checkbox'
+              sx={headingStyle}
+            >
+              Import
+            </TableCell>
             <TableCell sx={headingStyle}>Date</TableCell>
             <TableCell sx={headingStyle}>Narration</TableCell>
             <TableCell sx={headingStyle}>Type</TableCell>
             <TableCell sx={headingStyle}>Amount</TableCell>
-            <TableCell sx={headingStyle}>Bank</TableCell>
             <TableCell sx={headingStyle}>Status</TableCell>
-            <TableCell sx={headingStyle}>Action</TableCell>
           </TableRow>
         </TableHead>
         <TableBody>
-          {rows.map((row, index) => (
+          {rows.map(row => (
             <TableRow
-              key={index}
+              key={row.rowId}
+              hover
               sx={{
                 backgroundColor: row.isDuplicate
                   ? mode === 'dark'
@@ -68,6 +80,13 @@ const StatementPreviewTable: React.FC<StatementPreviewTableProps> = ({ rows, onD
                   : 'inherit',
               }}
             >
+              <TableCell padding='checkbox'>
+                <Checkbox
+                  checked={row.selected}
+                  onChange={e => onToggleSelect(row.rowId, e.target.checked)}
+                  inputProps={{ 'aria-label': `import transaction ${row.narration}` }}
+                />
+              </TableCell>
               <TableCell sx={{ whiteSpace: 'nowrap' }}>{dayjs(row.transactionDate).format('DD/MM/YYYY')}</TableCell>
               <TableCell sx={{ maxWidth: 300 }}>
                 <Typography
@@ -89,67 +108,42 @@ const StatementPreviewTable: React.FC<StatementPreviewTableProps> = ({ rows, onD
               >
                 ₹ {Number(row.amount).toFixed(2)}
               </TableCell>
-              <TableCell>{row.bankName}</TableCell>
               <TableCell>
-                {row.isDuplicate ? (
-                  <Chip
-                    icon={<WarningAmberIcon />}
-                    label='Duplicate'
-                    size='small'
-                    color='warning'
-                    variant='outlined'
-                  />
-                ) : (
-                  <Chip
-                    label='New'
-                    size='small'
-                    color='success'
-                    variant='outlined'
-                  />
-                )}
-              </TableCell>
-              <TableCell>
-                {row.isDuplicate ? (
-                  <ToggleButtonGroup
-                    value={row.duplicateAction}
-                    exclusive
-                    size='small'
-                    onChange={(_, value: 'skip' | 'overwrite' | null) => {
-                      if (value !== null) {
-                        onDuplicateActionChange(index, value)
-                      }
-                    }}
-                  >
-                    <ToggleButton
-                      value='skip'
-                      aria-label='skip duplicate'
-                    >
-                      Skip
-                    </ToggleButton>
-                    <ToggleButton
-                      value='overwrite'
-                      aria-label='overwrite duplicate'
-                    >
-                      Overwrite
-                    </ToggleButton>
-                  </ToggleButtonGroup>
-                ) : (
-                  <Box sx={{ pl: 1 }}>
-                    <Typography
-                      variant='body2'
-                      color='text.secondary'
-                    >
-                      Import
-                    </Typography>
-                  </Box>
-                )}
+                <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>
+                  {row.isDuplicate && (
+                    <Chip
+                      icon={<WarningAmberIcon />}
+                      label='Duplicate'
+                      size='small'
+                      color='warning'
+                      variant='outlined'
+                    />
+                  )}
+                  {row.hasWarning && (
+                    <Chip
+                      icon={<WarningAmberIcon />}
+                      label='Warning'
+                      size='small'
+                      color='warning'
+                      variant='outlined'
+                    />
+                  )}
+                  {!row.isDuplicate && !row.hasWarning && (
+                    <Chip
+                      label='New'
+                      size='small'
+                      color='success'
+                      variant='outlined'
+                    />
+                  )}
+                </Box>
               </TableCell>
             </TableRow>
           ))}
           {rows.length === 0 && (
             <TableRow>
               <TableCell
-                colSpan={7}
+                colSpan={6}
                 sx={{ textAlign: 'center', py: 4 }}
               >
                 <Typography
