@@ -1,3 +1,9 @@
+## [1.7.0](https://github.com/devshahid/money-mind-client/compare/v1.6.0...v1.7.0) (2026-12-08)
+
+### Features
+
+- **statement:** implement stateless PDF import flow in StatementUpload ([fd13a06](https://github.com/devshahid/money-mind-client/commit/fd13a06c724744d278873f5b253395e1f197804a))
+
 ## [1.6.0](https://github.com/devshahid/money-mind-client/compare/v1.5.1...v1.6.0) (2026-09-08)
 
 ### Features
