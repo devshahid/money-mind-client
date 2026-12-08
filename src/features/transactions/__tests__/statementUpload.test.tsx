@@ -135,6 +135,8 @@ describe('StatementUpload — PDF import', () => {
     mocked.parseStatement
       .mockResolvedValueOnce(parseErr('password_required', 'PASSWORD_REQUIRED'))
       .mockResolvedValueOnce(parseErr('password_incorrect', 'INVALID_PASSWORD'))
+      .mockResolvedValueOnce(previewReady([previewRow({ rowId: 'r0' })]))
+    mocked.getUserBankNames.mockResolvedValue([])
     renderComponent()
     selectPdf()
 
@@ -143,6 +145,9 @@ describe('StatementUpload — PDF import', () => {
     fireEvent.click(screen.getByRole('button', { name: /unlock/i }))
 
     expect(await screen.findByText(/incorrect password/i)).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('statement password'), { target: { value: 'correct' } })
+    fireEvent.click(screen.getByRole('button', { name: /unlock/i }))
+    expect(await screen.findByRole('button', { name: /confirm import/i })).toBeInTheDocument()
   })
 
   it('shows a friendly message for an unsupported bank and does not preview', async () => {
@@ -150,6 +155,63 @@ describe('StatementUpload — PDF import', () => {
     renderComponent()
     selectPdf()
     expect(await screen.findByText(/don.t support this bank yet/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /confirm import/i })).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ['unsupported_file', 'UNSUPPORTED_FILE', /not a valid PDF/i],
+    ['file_too_large', 'FILE_TOO_LARGE', /too large/i],
+    ['unsupported_scanned', 'UNSUPPORTED_SCANNED', /scanned\/image PDF/i],
+    ['ambiguous_bank', 'AMBIGUOUS_BANK', /could not determine which bank/i],
+    ['extraction_failed', 'EXTRACTION_FAILED', /could not read this PDF/i],
+    ['parse_failed', 'PARSE_FAILED', /could not interpret this statement/i],
+    ['validation_failed', 'VALIDATION_FAILED', /could not be validated/i],
+  ] as const)(
+    'shows the safe message for %s and does not expose an import action',
+    async (status, errorCode, expectedMessage) => {
+      mocked.parseStatement.mockResolvedValue(parseErr(status, errorCode))
+      renderComponent()
+      selectPdf()
+
+      expect(await screen.findByText(expectedMessage)).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: /confirm import/i })).not.toBeInTheDocument()
+      expect(mocked.confirmStatementImport).not.toHaveBeenCalled()
+    }
+  )
+
+  it('rejects a PDF larger than the client limit without sending it to the parser', async () => {
+    renderComponent()
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement
+    const oversizedPdf = new File([new Uint8Array(10 * 1024 * 1024 + 1)], 'large.pdf', {
+      type: 'application/pdf',
+    })
+    fireEvent.change(input, { target: { files: [oversizedPdf] } })
+
+    expect(await screen.findByText(/under 10 MB/i)).toBeInTheDocument()
+    expect(mocked.parseStatement).not.toHaveBeenCalled()
+  })
+
+  it('does not expose import controls when the preview contains no transactions', async () => {
+    mocked.parseStatement.mockResolvedValue(previewReady([]))
+    renderComponent()
+    selectPdf()
+
+    expect(await screen.findByText(/no transactions were found/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /confirm import/i })).not.toBeInTheDocument()
+    expect(mocked.confirmStatementImport).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['network failure', new Error('Network Error')],
+    ['unauthorized response', new Error('UNAUTHORIZED: private response details')],
+    ['internal server error', new Error('INTERNAL_ERROR: private response details')],
+  ])('shows a generic message for a %s', async (_failure, error) => {
+    mocked.parseStatement.mockRejectedValue(error)
+    renderComponent()
+    selectPdf()
+
+    expect(await screen.findByText(/something went wrong while processing the statement/i)).toBeInTheDocument()
+    expect(screen.queryByText(/private response details/i)).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /confirm import/i })).not.toBeInTheDocument()
   })
 
@@ -176,6 +238,56 @@ describe('StatementUpload — PDF import', () => {
     // Only the unique row (r0) is selected by default; the duplicate (r1) is not.
     expect(transactions).toHaveLength(1)
     expect(transactions[0].narration).toBe('UPI payment')
+  })
+
+  it('requires acknowledgement before importing a preview with warnings', async () => {
+    mocked.getUserBankNames.mockResolvedValue([])
+    mocked.parseStatement.mockResolvedValue({
+      ...previewReady([previewRow({ rowId: 'r0', validationStatus: 'warning' })]),
+      validationReport: {
+        classification: 'warnings',
+        reconciliationAvailable: false,
+        reasons: ['balance_unavailable'],
+        perRow: {},
+      },
+    })
+    mocked.confirmStatementImport.mockResolvedValue({ inserted: 1, skipped: 0, uploadKey: 'u1' })
+
+    renderComponent()
+    selectPdf()
+
+    const confirmButton = await screen.findByRole('button', { name: /confirm import/i })
+    expect(confirmButton).toBeDisabled()
+    fireEvent.click(screen.getByLabelText(/I have reviewed the warnings and want to import the selected transactions/i))
+    expect(confirmButton).toBeEnabled()
+
+    fireEvent.click(confirmButton)
+    await waitFor(() => expect(mocked.confirmStatementImport).toHaveBeenCalledTimes(1))
+  })
+
+  it('prevents a second confirmation while the first import is in flight', async () => {
+    mocked.getUserBankNames.mockResolvedValue([])
+    mocked.parseStatement.mockResolvedValue(previewReady([previewRow({ rowId: 'r0' })]))
+    let finishImport: () => void = () => undefined
+    mocked.confirmStatementImport.mockReturnValue(
+      new Promise<{ inserted: number; skipped: number; uploadKey: string | null }>(resolve => {
+        finishImport = () => resolve({ inserted: 1, skipped: 0, uploadKey: 'u1' })
+      })
+    )
+
+    renderComponent()
+    selectPdf()
+
+    const confirmButton = await screen.findByRole('button', { name: /confirm import/i })
+    fireEvent.click(confirmButton)
+    expect(confirmButton).toBeDisabled()
+    fireEvent.click(confirmButton)
+    expect(mocked.confirmStatementImport).toHaveBeenCalledTimes(1)
+
+    finishImport()
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /confirm import/i })).not.toBeInTheDocument()
+    })
   })
 
   it('never writes the password to localStorage', async () => {
