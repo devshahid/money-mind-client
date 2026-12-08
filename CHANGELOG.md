@@ -1,3 +1,9 @@
+## [1.7.1](https://github.com/devshahid/money-mind-client/compare/v1.7.0...v1.7.1) (2026-12-08)
+
+### Bug Fixes
+
+- **statement:** disable automatic retries for PDF parsing ([562a9a7](https://github.com/devshahid/money-mind-client/commit/562a9a75574966aa3a7aa63974bd86ee850f3644))
+
 ## [1.7.0](https://github.com/devshahid/money-mind-client/compare/v1.6.0...v1.7.0) (2026-12-08)
 
 ### Features
