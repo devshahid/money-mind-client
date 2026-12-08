@@ -7,6 +7,7 @@ const RETRY_DELAY_MS = 1500
 
 interface RetryableConfig extends InternalAxiosRequestConfig {
   _retryCount?: number
+  _skipRetry?: boolean
 }
 
 /**
@@ -58,7 +59,7 @@ axiosClient.interceptors.response.use(
     }
 
     // Retry logic for network errors
-    if (config && isRetryableError(error)) {
+    if (config && !config._skipRetry && isRetryableError(error)) {
       config._retryCount = config._retryCount || 0
 
       if (config._retryCount < MAX_RETRIES) {

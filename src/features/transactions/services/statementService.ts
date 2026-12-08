@@ -69,10 +69,17 @@ export const parseStatement = async (
   if (password) formData.append('password', password)
   if (bankHint) formData.append('bankHint', bankHint)
 
+  // Parsing can consume significant server resources; let the user retry explicitly.
+  const config = {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    _skipRetry: true,
+  }
   try {
-    const response = await axiosClient.post<StatementParseResult>(API_ROUTES.transactionLogs.statementParse, formData, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-    })
+    const response = await axiosClient.post<StatementParseResult>(
+      API_ROUTES.transactionLogs.statementParse,
+      formData,
+      config
+    )
     return response.data
   } catch (err) {
     // A 400 carrying a valid contract body is a normal parse outcome, not a failure.

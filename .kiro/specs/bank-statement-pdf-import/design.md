@@ -93,6 +93,7 @@ The client maps these to UI states/messages. `password_required` is a 200 flow-b
 - Password: masked input, local state only, cleared promptly; never in Redux/localStorage/IndexedDB/console/analytics; sent only in the multipart parse request body.
 - Never render raw backend errors, PDF bytes, or coordinate data.
 - Reuse existing auth (axios attaches the session token).
+- PDF parse requests do not automatically retry on network or gateway failures; users may retry explicitly.
 
 ## Responsive & Accessibility
 
