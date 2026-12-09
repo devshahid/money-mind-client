@@ -23,7 +23,6 @@ import * as XLSX from 'xlsx'
 import {
   parseStatement,
   confirmStatementImport,
-  getUserBankNames,
   importTransactions,
   type ITransactionPayload,
 } from '../../services/statementService'
@@ -34,7 +33,7 @@ import type {
   ValidationReport,
 } from '../../types/statementImport'
 import { isPreviewReady } from '../../types/statementImport'
-import { bankDisplayName, buildBankOptions } from '../../constants/supportedBanks'
+import { bankDisplayName, buildBankOptions, OTHER_BANK_OPTION } from '../../constants/supportedBanks'
 import { listTransactions } from '../../store/transactionSlice'
 import { useAppDispatch, useAppSelector } from '../../../../shared/hooks/slice-hooks'
 import { useSnackbar } from '../../../../shared/contexts/SnackBarContext'
@@ -59,7 +58,7 @@ const PARSE_ERROR_MESSAGES: Record<string, string> = {
   validation_failed: 'This statement could not be validated, so it was not imported.',
 }
 
-type WizardStep = 0 | 1 | 2 // Select File | Bank Name (Excel only) | Preview
+type WizardStep = 0 | 1 | 2 // Select File | Bank Name (spreadsheet) | Preview
 type LocalPhase = 'idle' | 'parsing' | 'password' | 'importing'
 
 interface StatementUploadProps {
@@ -77,33 +76,32 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
   const [file, setFile] = useState<File | null>(null)
   const [isPdf, setIsPdf] = useState(false)
 
-  // Excel-path bank name (manual, unchanged behavior).
-  const [excelBankName, setExcelBankName] = useState('')
-
-  // PDF-path state.
+  // Shared bank selection for PDF and spreadsheet imports.
   const [password, setPassword] = useState('')
   const [passwordError, setPasswordError] = useState(false)
   const [preview, setPreview] = useState<PreviewTransaction[] | null>(null)
   const [validation, setValidation] = useState<ValidationReport | null>(null)
   const [selectedBank, setSelectedBank] = useState('')
-  const [bankOptions, setBankOptions] = useState<string[]>([])
+  const [customBankName, setCustomBankName] = useState('')
+  const [bankOptions, setBankOptions] = useState<string[]>(buildBankOptions())
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set())
   const [warningsAck, setWarningsAck] = useState(false)
 
   const STEPS = isPdf ? ['Select File', 'Review & Confirm'] : ['Select File', 'Bank Name', 'Preview & Confirm']
+  const bankNameForImport = selectedBank === OTHER_BANK_OPTION ? customBankName : selectedBank
 
   const resetState = (): void => {
     setActiveStep(0)
     setPhase('idle')
     setFile(null)
     setIsPdf(false)
-    setExcelBankName('')
     setPassword('')
     setPasswordError(false)
     setPreview(null)
     setValidation(null)
     setSelectedBank('')
-    setBankOptions([])
+    setCustomBankName('')
+    setBankOptions(buildBankOptions())
     setSelectedRowIds(new Set())
     setWarningsAck(false)
   }
@@ -131,13 +129,16 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
     if (pdf) {
       void runParse(selected, undefined)
     } else {
+      setSelectedBank('')
+      setCustomBankName('')
+      setBankOptions(buildBankOptions())
       setActiveStep(1)
     }
   }
 
   // ---- PDF flow ----
 
-  const applyParseResult = async (result: StatementParseResult): Promise<void> => {
+  const applyParseResult = (result: StatementParseResult): void => {
     if (result.status === 'password_required') {
       setPhase('password')
       return
@@ -162,17 +163,12 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
     }
 
     const detectedName = bankDisplayName(result.bankId)
-    let userNames: string[] = []
-    try {
-      userNames = await getUserBankNames()
-    } catch {
-      // Non-critical — fall back to canonical names only.
-    }
 
     setPreview(result.previewTransactions)
     setValidation(result.validationReport)
     setSelectedBank(detectedName)
-    setBankOptions(buildBankOptions(userNames, detectedName))
+    setCustomBankName('')
+    setBankOptions(buildBankOptions(detectedName))
     // Default selection: unique rows selected, duplicates deselected.
     setSelectedRowIds(
       new Set(result.previewTransactions.filter(p => p.duplicateStatus !== 'duplicate').map(p => p.rowId))
@@ -188,7 +184,7 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
     setPhase('parsing')
     try {
       const result = await parseStatement(pdfFile, pwd)
-      await applyParseResult(result)
+      applyParseResult(result)
     } catch {
       showErrorSnackbar('Something went wrong while processing the statement. Please try again.')
       setPhase('idle')
@@ -220,14 +216,14 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
       showErrorSnackbar('Select at least one transaction to import.')
       return
     }
-    if (!selectedBank.trim()) {
+    if (!bankNameForImport.trim()) {
       showErrorSnackbar('Please choose a bank name.')
       return
     }
 
     setPhase('importing')
     try {
-      const result = await confirmStatementImport(selectedBank.trim(), transactions)
+      const result = await confirmStatementImport(bankNameForImport.trim(), transactions)
       showSuccessSnackbar(`Imported ${result.inserted} transaction(s); skipped ${result.skipped}.`)
       void dispatch(listTransactions({ page: String(page), limit }))
       handleClose()
@@ -237,7 +233,7 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
     }
   }
 
-  // ---- Excel/CSV flow (unchanged behavior) ----
+  // ---- Excel/CSV flow ----
 
   const parseClientSide = (fileToRead: File): Promise<ITransactionPayload[]> => {
     return new Promise((resolve, reject) => {
@@ -292,14 +288,14 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
   }
 
   const handleExcelImport = async (): Promise<void> => {
-    if (!file || !excelBankName.trim()) {
-      showErrorSnackbar('Please enter a bank name before proceeding.')
+    if (!file || !bankNameForImport.trim()) {
+      showErrorSnackbar('Please choose or enter a bank name before proceeding.')
       return
     }
     setPhase('importing')
     try {
       const rows = await parseClientSide(file)
-      await importTransactions(rows, excelBankName.trim())
+      await importTransactions(rows, bankNameForImport.trim())
       showSuccessSnackbar(`Imported ${rows.length} transaction(s).`)
       void dispatch(listTransactions({ page: String(page), limit }))
       handleClose()
@@ -314,7 +310,7 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
   const classification = validation?.classification
   const hasWarnings = classification === 'warnings'
   const confirmDisabled =
-    phase === 'importing' || selectedRowIds.size === 0 || !selectedBank.trim() || (hasWarnings && !warningsAck)
+    phase === 'importing' || selectedRowIds.size === 0 || !bankNameForImport.trim() || (hasWarnings && !warningsAck)
 
   const previewRows: PreviewRow[] = (preview ?? []).map(p => ({
     rowId: p.rowId,
@@ -403,25 +399,39 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
           </Box>
         )}
 
-        {/* Excel bank name step */}
+        {/* Spreadsheet bank selector */}
         {!isPdf && activeStep === 1 && (
           <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'center', py: 4, gap: 2 }}>
             <Typography
               variant='body1'
               color='text.secondary'
             >
-              Enter the bank name for this statement
+              Select a bank for this statement
             </Typography>
-            <TextField
-              label='Bank Name'
-              value={excelBankName}
-              onChange={e => setExcelBankName(e.target.value)}
-              sx={{ width: { xs: '100%', sm: 300 } }}
-              autoFocus
-              onKeyDown={e => {
-                if (e.key === 'Enter') void handleExcelImport()
+            <Autocomplete
+              options={[...bankOptions, OTHER_BANK_OPTION]}
+              value={selectedBank}
+              onChange={(_, value) => {
+                setSelectedBank(value ?? '')
+                setCustomBankName('')
               }}
+              sx={{ width: { xs: '100%', sm: 300 } }}
+              renderInput={params => (
+                <TextField
+                  {...params}
+                  label='Bank Name'
+                  helperText='Search for a bank or choose Other / Not listed.'
+                />
+              )}
             />
+            {selectedBank === OTHER_BANK_OPTION && (
+              <TextField
+                label='Custom bank name'
+                value={customBankName}
+                onChange={e => setCustomBankName(e.target.value)}
+                sx={{ width: { xs: '100%', sm: 300 } }}
+              />
+            )}
             {file && (
               <Typography
                 variant='body2'
@@ -459,20 +469,29 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
 
             <Box sx={{ display: 'flex', flexDirection: { xs: 'column', sm: 'row' }, gap: 2, mb: 2 }}>
               <Autocomplete
-                freeSolo
-                options={bankOptions}
+                options={[...bankOptions, OTHER_BANK_OPTION]}
                 value={selectedBank}
-                onChange={(_, v) => setSelectedBank(v ?? '')}
-                onInputChange={(_, v) => setSelectedBank(v)}
+                onChange={(_, value) => {
+                  setSelectedBank(value ?? '')
+                  setCustomBankName('')
+                }}
                 sx={{ width: { xs: '100%', sm: 320 } }}
                 renderInput={params => (
                   <TextField
                     {...params}
                     label='Bank'
-                    helperText='Detected automatically; pick an existing name to keep it consistent.'
+                    helperText='Detected automatically; choose another bank or select Other / Not listed.'
                   />
                 )}
               />
+              {selectedBank === OTHER_BANK_OPTION && (
+                <TextField
+                  label='Custom bank name'
+                  value={customBankName}
+                  onChange={e => setCustomBankName(e.target.value)}
+                  sx={{ width: { xs: '100%', sm: 320 } }}
+                />
+              )}
               <Typography
                 variant='body2'
                 color='text.secondary'
@@ -485,6 +504,9 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
             <StatementPreviewTable
               rows={previewRows}
               onToggleSelect={toggleRow}
+              onToggleSelectAll={selected =>
+                setSelectedRowIds(selected ? new Set(preview.map(row => row.rowId)) : new Set())
+              }
             />
 
             {hasWarnings && (
@@ -540,7 +562,7 @@ const StatementUpload: React.FC<StatementUploadProps> = ({ open, onClose }) => {
             <Button
               variant='contained'
               onClick={() => void handleExcelImport()}
-              disabled={busy || !excelBankName.trim()}
+              disabled={busy || !selectedBank.trim()}
             >
               {phase === 'importing' ? <CircularProgress size={20} /> : 'Import'}
             </Button>

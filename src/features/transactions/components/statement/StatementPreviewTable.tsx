@@ -39,11 +39,15 @@ export interface PreviewRow {
 interface StatementPreviewTableProps {
   rows: PreviewRow[]
   onToggleSelect: (rowId: string, selected: boolean) => void
+  onToggleSelectAll: (selected: boolean) => void
 }
 
-const StatementPreviewTable: React.FC<StatementPreviewTableProps> = ({ rows, onToggleSelect }) => {
+const StatementPreviewTable: React.FC<StatementPreviewTableProps> = ({ rows, onToggleSelect, onToggleSelectAll }) => {
   const { mode } = useContext(ColorModeContext)
   const headingStyle = commonTableHeadingStyles(mode)
+  const selectedCount = rows.filter(row => row.selected).length
+  const allSelected = rows.length > 0 && selectedCount === rows.length
+  const partiallySelected = selectedCount > 0 && !allSelected
 
   return (
     <TableContainer sx={{ maxHeight: '60vh' }}>
@@ -58,7 +62,16 @@ const StatementPreviewTable: React.FC<StatementPreviewTableProps> = ({ rows, onT
               padding='checkbox'
               sx={headingStyle}
             >
-              Import
+              <Checkbox
+                checked={allSelected}
+                indeterminate={partiallySelected}
+                disabled={rows.length === 0}
+                onChange={e => onToggleSelectAll(e.target.checked)}
+                inputProps={{
+                  'aria-label': 'Select all transactions',
+                  'aria-checked': partiallySelected ? 'mixed' : allSelected,
+                }}
+              />
             </TableCell>
             <TableCell sx={headingStyle}>Date</TableCell>
             <TableCell sx={headingStyle}>Narration</TableCell>

@@ -111,13 +111,3 @@ export const confirmStatementImport = async (
   )
   return response.data.output
 }
-
-/**
- * The distinct bank names the user already has (for the bank selector). The
- * client unions these with the canonical supported-bank display names. Uses the
- * server's `sendResponse` envelope (`response.data.output`).
- */
-export const getUserBankNames = async (): Promise<string[]> => {
-  const response = await axiosClient.get<{ output: string[] }>(API_ROUTES.transactionLogs.bankNames)
-  return response.data.output
-}

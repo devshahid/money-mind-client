@@ -1,11 +1,12 @@
 /**
- * StatementUpload — PDF import flow tests (frontend task 8).
+ * StatementUpload — PDF and spreadsheet import flow tests.
  *
  * Renders the real component against a real Redux store + Snackbar + theme,
  * mocking the statement service at the module boundary. Covers the stateless
  * PDF state machine: password required/incorrect, unsupported_bank (friendly),
  * preview_ready → confirm sends { bankName, transactions } with only the
- * selected rows, and that the password is never persisted.
+ * selected rows, shared bank choices for spreadsheets, and that the password
+ * is never persisted.
  *
  * @vitest-environment jsdom
  */
@@ -36,13 +37,13 @@ import type {
 // lints with --max-warnings 0). Defined via vi.hoisted so they exist before the
 // hoisted vi.mock factory runs. We drive parse via the mocked service since jsdom
 // cannot exercise a real file→parse round trip.
-const { parseStatementMock, confirmStatementImportMock, getUserBankNamesMock } = vi.hoisted(() => ({
+const { parseStatementMock, confirmStatementImportMock, importTransactionsMock } = vi.hoisted(() => ({
   parseStatementMock: vi.fn<(f: File, p?: string) => Promise<StatementParseResult>>(),
   confirmStatementImportMock:
     vi.fn<
       (b: string, t: CanonicalTransaction[]) => Promise<{ inserted: number; skipped: number; uploadKey: string | null }>
     >(),
-  getUserBankNamesMock: vi.fn<() => Promise<string[]>>(),
+  importTransactionsMock: vi.fn(),
 }))
 
 vi.mock('../services/statementService', async () => {
@@ -51,8 +52,7 @@ vi.mock('../services/statementService', async () => {
     ...actual,
     parseStatement: parseStatementMock,
     confirmStatementImport: confirmStatementImportMock,
-    getUserBankNames: getUserBankNamesMock,
-    importTransactions: vi.fn(),
+    importTransactions: importTransactionsMock,
   }
 })
 
@@ -116,7 +116,7 @@ const previewReady = (rows: PreviewTransaction[]): StatementParseResult => ({
 const mocked = {
   parseStatement: parseStatementMock,
   confirmStatementImport: confirmStatementImportMock,
-  getUserBankNames: getUserBankNamesMock,
+  importTransactions: importTransactionsMock,
 }
 
 describe('StatementUpload — PDF import', () => {
@@ -136,7 +136,6 @@ describe('StatementUpload — PDF import', () => {
       .mockResolvedValueOnce(parseErr('password_required', 'PASSWORD_REQUIRED'))
       .mockResolvedValueOnce(parseErr('password_incorrect', 'INVALID_PASSWORD'))
       .mockResolvedValueOnce(previewReady([previewRow({ rowId: 'r0' })]))
-    mocked.getUserBankNames.mockResolvedValue([])
     renderComponent()
     selectPdf()
 
@@ -156,6 +155,62 @@ describe('StatementUpload — PDF import', () => {
     selectPdf()
     expect(await screen.findByText(/don.t support this bank yet/i)).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /confirm import/i })).not.toBeInTheDocument()
+  })
+
+  it('imports a spreadsheet using the selected bank from the static list', async () => {
+    mocked.importTransactions.mockResolvedValue([])
+    renderComponent()
+
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement
+    fireEvent.change(input, {
+      target: {
+        files: [new File(['Date,Description,Amount\n01/01/2026,Test,10'], 'statement.csv', { type: 'text/csv' })],
+      },
+    })
+
+    const bankSelector = await screen.findByRole('combobox', { name: /bank name/i })
+    fireEvent.mouseDown(bankSelector)
+
+    const hdfcOption = await screen.findByRole('option', { name: 'HDFC Bank' })
+    expect(screen.getByRole('option', { name: 'Other / Not listed' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'HDFC', exact: true })).not.toBeInTheDocument()
+    fireEvent.click(hdfcOption)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }))
+
+    await waitFor(() =>
+      expect(mocked.importTransactions).toHaveBeenCalledWith(
+        expect.arrayContaining([expect.objectContaining({ narration: 'Test' })]),
+        'HDFC Bank'
+      )
+    )
+  })
+
+  it('allows a custom bank name when Other is selected', async () => {
+    mocked.importTransactions.mockResolvedValue([])
+    renderComponent()
+
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement
+    fireEvent.change(input, {
+      target: {
+        files: [new File(['Date,Description,Amount\n01/01/2026,Test,10'], 'statement.csv', { type: 'text/csv' })],
+      },
+    })
+
+    const bankSelector = await screen.findByRole('combobox', { name: /bank name/i })
+    fireEvent.mouseDown(bankSelector)
+    fireEvent.click(await screen.findByRole('option', { name: 'Other / Not listed' }))
+    fireEvent.change(screen.getByRole('textbox', { name: /custom bank name/i }), {
+      target: { value: 'My Local Bank' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Import' }))
+
+    await waitFor(() =>
+      expect(mocked.importTransactions).toHaveBeenCalledWith(
+        expect.arrayContaining([expect.objectContaining({ narration: 'Test' })]),
+        'My Local Bank'
+      )
+    )
   })
 
   it.each([
@@ -216,7 +271,6 @@ describe('StatementUpload — PDF import', () => {
   })
 
   it('renders the preview and confirms only the selected rows as { bankName, transactions }', async () => {
-    mocked.getUserBankNames.mockResolvedValue([])
     mocked.parseStatement.mockResolvedValue(
       previewReady([
         previewRow({ rowId: 'r0' }),
@@ -240,8 +294,72 @@ describe('StatementUpload — PDF import', () => {
     expect(transactions[0].narration).toBe('UPI payment')
   })
 
+  it('selects and deselects all preview rows, including duplicates', async () => {
+    mocked.parseStatement.mockResolvedValue(
+      previewReady([
+        previewRow({ rowId: 'r0' }),
+        previewRow({
+          rowId: 'r1',
+          duplicateStatus: 'duplicate',
+          transaction: {
+            transactionDate: '2026-02-02T00:00:00.000Z',
+            narration: 'Duplicate payment',
+            amount: 50,
+            direction: 'debit',
+          },
+        }),
+      ])
+    )
+    mocked.confirmStatementImport.mockResolvedValue({ inserted: 1, skipped: 1, uploadKey: 'u1' })
+    renderComponent()
+    selectPdf()
+
+    const selectAll = await screen.findByRole('checkbox', { name: /select all transactions/i })
+    const first = screen.getByRole('checkbox', { name: /import transaction UPI payment/i })
+    const duplicate = screen.getByRole('checkbox', { name: /import transaction Duplicate payment/i })
+    expect(first).toBeChecked()
+    expect(duplicate).not.toBeChecked()
+    expect(selectAll).toHaveAttribute('aria-checked', 'mixed')
+
+    fireEvent.click(selectAll)
+    expect(first).toBeChecked()
+    expect(duplicate).toBeChecked()
+    expect(selectAll).toBeChecked()
+
+    fireEvent.click(selectAll)
+    expect(first).not.toBeChecked()
+    expect(duplicate).not.toBeChecked()
+    expect(screen.getByRole('button', { name: /confirm import/i })).toBeDisabled()
+
+    fireEvent.click(first)
+    expect(selectAll).toHaveAttribute('aria-checked', 'mixed')
+    fireEvent.click(selectAll)
+    fireEvent.click(screen.getByRole('button', { name: /confirm import/i }))
+    await waitFor(() => expect(mocked.confirmStatementImport).toHaveBeenCalledTimes(1))
+    expect(mocked.confirmStatementImport.mock.calls[0][1]).toHaveLength(2)
+  })
+
+  it('lets the user change the PDF bank name selected by detection', async () => {
+    mocked.parseStatement.mockResolvedValue(previewReady([previewRow({ rowId: 'r0' })]))
+    mocked.confirmStatementImport.mockResolvedValue({ inserted: 1, skipped: 0, uploadKey: 'u1' })
+    renderComponent()
+    selectPdf()
+
+    await screen.findByRole('button', { name: /confirm import/i })
+    const bankSelector = screen.getByRole('combobox', { name: 'Bank' })
+    fireEvent.mouseDown(bankSelector)
+    fireEvent.click(await screen.findByRole('option', { name: 'State Bank of India' }))
+    fireEvent.click(screen.getByRole('button', { name: /confirm import/i }))
+
+    await waitFor(() =>
+      expect(mocked.confirmStatementImport).toHaveBeenCalledWith(
+        'State Bank of India',
+        expect.arrayContaining([expect.objectContaining({ narration: 'UPI payment' })])
+      )
+    )
+  })
+
   it('requires acknowledgement before importing a preview with warnings', async () => {
-    mocked.getUserBankNames.mockResolvedValue([])
     mocked.parseStatement.mockResolvedValue({
       ...previewReady([previewRow({ rowId: 'r0', validationStatus: 'warning' })]),
       validationReport: {
@@ -266,7 +384,6 @@ describe('StatementUpload — PDF import', () => {
   })
 
   it('prevents a second confirmation while the first import is in flight', async () => {
-    mocked.getUserBankNames.mockResolvedValue([])
     mocked.parseStatement.mockResolvedValue(previewReady([previewRow({ rowId: 'r0' })]))
     let finishImport: () => void = () => undefined
     mocked.confirmStatementImport.mockReturnValue(
@@ -294,7 +411,6 @@ describe('StatementUpload — PDF import', () => {
     mocked.parseStatement
       .mockResolvedValueOnce(parseErr('password_required', 'PASSWORD_REQUIRED'))
       .mockResolvedValueOnce(previewReady([previewRow({ rowId: 'r0' })]))
-    mocked.getUserBankNames.mockResolvedValue([])
     renderComponent()
     selectPdf()
 
