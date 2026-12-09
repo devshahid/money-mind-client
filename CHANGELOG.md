@@ -1,3 +1,9 @@
+## [1.8.0](https://github.com/devshahid/money-mind-client/compare/v1.7.1...v1.8.0) (2026-12-09)
+
+### Features
+
+- unify bank selection and add select-all for statement previews ([47ee602](https://github.com/devshahid/money-mind-client/commit/47ee6024d524761a65595154f3540d7fe88e6b00))
+
 ## [1.7.1](https://github.com/devshahid/money-mind-client/compare/v1.7.0...v1.7.1) (2026-12-08)
 
 ### Bug Fixes
